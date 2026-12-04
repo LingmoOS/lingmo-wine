@@ -1,3 +1,9 @@
+lingmo-wine (1.0.3+lingmo5u1) unstable; urgency=medium
+
+  * Set Lingmo Package Installer as the default handler for Debian packages.
+
+ -- Lingmo OS Team <team@lingmo.org>  Wed, 25 Nov 2026 08:00:00 +0800
+
 lingmo-wine (1.0.2+lingmo5u1) unstable; urgency=medium
 
   * Launch EXE/MSI files directly on double-click, automatically initialize or

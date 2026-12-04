@@ -262,6 +262,49 @@ if name == 'wineboot' and not os.environ.get('NO_PREFIX'):
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum(r['command'] == 'wineboot' for r in self.commands()), 1)
 
+    def pe_file(self, machine=0x14c):
+        import struct
+        file = self.root / 'Real Header.exe'
+        header = bytearray(64)
+        header[:2] = b'MZ'
+        struct.pack_into('<I', header, 60, 64)
+        file.write_bytes(header + b'PE' + bytes(2) + struct.pack('<H', machine))
+        return file
+
+    def test_missing_32bit_runtime_detected_before_initialization(self):
+        import subprocess
+        file = self.pe_file()
+        before = len(self.store.listing()['environments'])
+        with patch.object(wine.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, b'wine-10.0', b'it looks like wine32 is missing, you should install it.')):
+            with self.assertRaisesRegex(wine.WineError, 'wine32:i386'):
+                self.store.open_file(str(file))
+        self.assertEqual(len(self.store.listing()['environments']), before)
+        self.assertFalse(self.trace.exists())
+
+    def test_64bit_executable_does_not_require_split_wine32(self):
+        file = self.pe_file(0x8664)
+        with patch.object(wine.subprocess, 'run') as run:
+            self.store.check_runtime(file)
+            run.assert_not_called()
+
+    def test_32bit_runtime_without_missing_warning_is_allowed(self):
+        import subprocess
+        with patch.object(wine.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, b'wine-10.0', b'')):
+            self.store.check_runtime(self.pe_file())
+
+    def test_incomplete_32bit_prefix_is_not_accepted_as_ready(self):
+        prefix = self.store.environment(self.key) / 'prefix'
+        prefix.mkdir(); (prefix / 'system.reg').touch()
+        (self.store.environment(self.key) / 'ready').touch()
+        with self.assertRaisesRegex(wine.WineError, 'environment is incomplete'):
+            self.store.check_prefix32(self.store.environment(self.key))
+        system = prefix / 'drive_c/windows/syswow64'
+        system.mkdir(parents=True)
+        (system / 'ntdll.dll').touch(); (system / 'kernel32.dll').touch()
+        self.store.check_prefix32(self.store.environment(self.key))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import struct
 import sys
 import uuid
 
@@ -141,6 +142,39 @@ class Store:
             raise WineError(f'{name} is not installed. Install the Wine runtime packages first.')
         return path
 
+    @staticmethod
+    def is_pe32(path):
+        # Bounded PE header inspection; filenames and suffixes do not reveal
+        # whether a Windows executable needs the 32-bit loader.
+        with Path(path).open('rb') as stream:
+            header = stream.read(64)
+            if len(header) != 64 or header[:2] != b'MZ':
+                return False
+            offset = struct.unpack_from('<I', header, 60)[0]
+            if offset < 64 or offset > 1024 * 1024:
+                return False
+            stream.seek(offset)
+            pe = stream.read(6)
+            return pe == b'PE' + bytes(2) + bytes((0x4c, 0x01))
+
+    def check_runtime(self, file):
+        if file.suffix.lower() != '.exe' or not self.is_pe32(file):
+            return
+        try:
+            result = subprocess.run([self.program('wine'), '--version'],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=10, check=False)
+        except subprocess.TimeoutExpired:
+            raise WineError('Wine did not answer its runtime check.')
+        diagnostic = (result.stdout + result.stderr).decode('utf-8', errors='replace').lower()
+        # Follow the selected Wine runtime's own diagnostic, rather than
+        # assuming every build requires Debian's split wine32 package.
+        if 'wine32 is missing' in diagnostic:
+            raise WineError('This is a 32-bit Windows application, but Wine reports that wine32 is missing. '
+                            'Install wine32:i386 (sudo apt update && sudo apt install wine32:i386). '
+                            'An environment created before installation may also need wineboot -u. '
+                            '该程序为 32 位 Windows 应用，请先安装 wine32:i386。')
+
     def command(self, args, env, log, cwd=None, timeout=None):
         log.write((chr(10) + json.dumps(args, ensure_ascii=False) + chr(10)).encode())
         log.flush()
@@ -154,9 +188,11 @@ class Store:
         if result.returncode:
             raise WineError(f'Wine exited with code {result.returncode}. See the environment log.')
 
-    def initialize(self, key, env, log):
+    def initialize(self, key, env, log, needs_32bit=False):
         directory = self.environment(key)
         if (directory / 'ready').is_file() and (directory / 'prefix/system.reg').is_file():
+            if needs_32bit:
+                self.check_prefix32(directory)
             return
         print('Initializing the Windows environment…', flush=True)
         self.command([self.program('wineboot'), '--init'], env, log, timeout=120)
@@ -164,7 +200,19 @@ class Store:
         # Failed/partial initialization remains retryable.
         if not (directory / 'prefix/system.reg').is_file():
             raise WineError('Wine did not finish creating the environment.')
+        if needs_32bit:
+            self.check_prefix32(directory)
         (directory / 'ready').touch(mode=0o600)
+
+    @staticmethod
+    def check_prefix32(directory):
+        system = directory / 'prefix/drive_c/windows/syswow64'
+        if any(not (system / name).is_file() for name in ('ntdll.dll', 'kernel32.dll')):
+            raise WineError('This Wine environment is incomplete: 32-bit ntdll.dll/kernel32.dll is missing. '
+                            'It may have been created before wine32 was installed. '
+                            'Update or back up and recreate this environment; installing wine32 alone '
+                            'does not repair an existing prefix. '
+                            '运行环境缺少 32 位系统文件，请更新环境，或备份后重建。')
 
     def execute(self, key, operation, path=None):
         self.environment(key)
@@ -178,6 +226,8 @@ class Store:
         if operation not in ('run', 'configure', 'uninstall', 'initialize'):
             raise WineError('Unknown operation.')
         file = self.executable(path) if operation == 'run' else None
+        if file is not None:
+            self.check_runtime(file)
         with self.lock(key):
             env = self.wine_environment(key)
             filename = self.logs / (key + '.log')
@@ -185,7 +235,7 @@ class Store:
             if filename.exists() and filename.stat().st_size > 4 * 1024 * 1024:
                 filename.replace(filename.with_suffix('.previous.log'))
             with filename.open('ab') as log:
-                self.initialize(key, env, log)
+                self.initialize(key, env, log, file is not None and file.suffix.lower() == '.exe' and self.is_pe32(file))
                 if operation == 'initialize':
                     return
                 if operation == 'configure':
@@ -242,6 +292,7 @@ class Store:
         for name in ('wine', 'wineboot', 'wineserver'):
             self.program(name)
         file = self.executable(path)
+        self.check_runtime(file)
         self.execute(self.automatic_environment(file), 'run', str(file))
 
     def rename_environment(self, key, name):
